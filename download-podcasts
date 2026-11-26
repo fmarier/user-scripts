@@ -1,0 +1,72 @@
+#!/bin/bash
+
+podcasts="$HOME/podcasts"
+status=0
+
+if LANG=C nice ionice -n7 chronic /usr/bin/podget; then
+    shopt -s nullglob
+    playlists=("$podcasts"/*.m3u)
+    if ((${#playlists[@]})) && ! rm -f -- "${playlists[@]}"; then
+        echo "Failed to remove podcast playlists" >&2
+        status=1
+    fi
+
+    if list=$(mktemp); then
+        trap 'rm -f -- "$list"' EXIT
+
+        if find "$podcasts" -mindepth 1 -maxdepth 1 -type d ! -name hold \
+            -exec sh -c 'find "$@" -type f -iname "*.mp3" -print0' sh {} + >"$list"; then
+            while IFS= read -r -d '' file; do
+                relative=${file#"$podcasts"/}
+                podcast=${relative%%/*}
+                podcast=${podcast//_/ }
+
+                if ! tags=$(LC_ALL=C id3v2 -l "$file"); then
+                    echo "Failed to read ID3 tags: $file" >&2
+                    status=1
+                    continue
+                fi
+
+                missing=$(printf '%s\n' "$tags" | LC_ALL=C awk '
+                    /^id3v1 tag info for / { v1 = 1; next }
+                    /^id3v2 tag info for / { v1 = 0; next }
+                    v1 && /^Title  : / {
+                        if (substr($0, 49, 30) ~ /[^[:space:]]/) artist = 1
+                    }
+                    v1 && /^Album  : / {
+                        if (substr($0, 10, 30) ~ /[^[:space:]]/) album = 1
+                    }
+                    /^TPE1 / { artist = 1 }
+                    /^TALB / { album = 1 }
+                    END { print !artist, !album }
+                ')
+                read -r missing_artist missing_album <<<"$missing"
+                args=()
+                [[ $missing_artist == 1 ]] && args+=(-a "$podcast")
+                [[ $missing_album == 1 ]] && args+=(-A "$podcast")
+
+                if ((${#args[@]})) && ! id3v2 -2 "${args[@]}" "$file"; then
+                    echo "Failed to write ID3 tags: $file" >&2
+                    status=1
+                fi
+            done <"$list"
+        else
+            echo "Failed to find podcast files in $podcasts" >&2
+            status=1
+        fi
+    else
+        echo "Failed to create a temporary file" >&2
+        status=1
+    fi
+else
+    echo "podget failed; skipping playlist removal and tagging" >&2
+    status=1
+fi
+
+if ! find "$podcasts" -mindepth 1 -maxdepth 1 -type d ! -name hold \
+    -exec sh -c 'find "$@" -depth -type d -empty -delete' sh {} +; then
+    echo "Failed to remove empty podcast directories in $podcasts" >&2
+    status=1
+fi
+
+exit "$status"
