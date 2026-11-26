@@ -1,0 +1,71 @@
+#!/bin/bash
+set -euo pipefail
+
+prog=${0##*/}
+die() { echo "$prog: $*" >&2; exit 1; }
+
+[ $# -eq 2 ] || { echo "usage: $prog INPUT.m4b OUTPUT_DIR" >&2; exit 64; }
+in=$1
+outdir=$2
+[ -f "$in" ] || die "no such file: $in"
+jobs=${JOBS:-$(nproc)}
+
+for cmd in ffmpeg ffprobe jq detox; do
+  command -v "$cmd" >/dev/null || die "$cmd not found in PATH"
+done
+
+mkdir -p "$outdir"
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+meta() { ffprobe -v error -show_entries format_tags="$1" -of default=nw=1:nk=1 "$in"; }
+
+chapters=$(ffprobe -v error -print_format json -show_chapters "$in")
+total=$(jq '.chapters | length' <<<"$chapters")
+[ "$total" -gt 0 ] || die "no chapters found in $in"
+album=$(meta album); [ -z "$album" ] && album=$(meta title)
+
+cover="$tmp/cover.jpg"
+ffmpeg -nostdin -v error -y -i "$in" -map 0:v:0 -frames:v 1 "$cover" 2>/dev/null || cover=
+
+chapter() {
+  local n=$1 start=$2 end=$3 title=$4 num out
+  num=$(printf '%03d' "$n")
+  if [[ -z $title ]]; then
+    title="Chapter $n"
+    out="$outdir/$num.mp3"
+  elif [[ $title =~ ^[0-9]+$ ]]; then
+    title="Chapter $((10#$title))"
+    out="$outdir/$num.mp3"
+  else
+    out="$outdir/$num - ${title//\//_}.mp3"
+  fi
+
+  local cover_args=()
+  if [[ -n $cover ]]; then
+    cover_args=(-i "$cover" -map 1:v -c:v copy -disposition:v attached_pic
+                -metadata:s:v title="Album cover" -metadata:s:v comment="Cover (front)")
+  fi
+
+  if ! ffmpeg -nostdin -v error -y -ss "$start" -to "$end" -i "$in" \
+      "${cover_args[@]}" \
+      -map 0:a -c:a libmp3lame -q:a 4 \
+      -map_metadata 0 -map_chapters -1 \
+      -metadata title="$title" -metadata album="$album" -metadata track="$n/$total" \
+      -id3v2_version 3 \
+      "$out"; then
+    rm -f -- "$out"
+    echo "$prog: chapter $n ($title) failed" >&2
+    return 1
+  fi
+  detox -- "$out"
+}
+export -f chapter
+export prog in outdir album total cover
+
+jq -r '.chapters | to_entries[]
+       | [.key + 1, .value.start_time, .value.end_time, (.value.tags.title // "")]
+       | @tsv' <<<"$chapters" \
+  | tr '\t\n' '\0\0' \
+  | xargs -0 -n 4 -P "$jobs" bash -c 'set -euo pipefail; chapter "$@"' _ \
+  || die "one or more chapters failed"
